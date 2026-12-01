@@ -797,7 +797,42 @@ where
 
     // Dispatch on magic.
     let (kind, output_path, restored_size, n_files, is_dir) =
-        if &head[..5] == crate::solid_archive::MAGIC
+        if &head[..4] == b"NX6R" {
+            let out_dir = output_dir
+                .map(|p| p.to_path_buf())
+                .unwrap_or_else(|| parent.join(&stem));
+            std::fs::create_dir_all(&out_dir).map_err(|e| {
+                ApiError::new(
+                    "decompress.mkdir_failed",
+                    format!("mkdir {}: {}", out_dir.display(), e),
+                )
+            })?;
+            progress(ProgressEvent {
+                phase: "decrypting".to_string(),
+                current_file: stem.clone(),
+                files_done: 0,
+                files_total: 1,
+                bytes_done: 0,
+                bytes_total: 0,
+                elapsed_ms: 0,
+                bytes_per_sec: 0.0,
+                eta_ms: 0,
+            }.with_estimates(start));
+            let extracted = crate::nx6r::unpack_nx6r(input_path, &out_dir).map_err(|e| {
+                ApiError::new("nx6r.decompress_failed", format!("unpack nx6r: {}", e))
+            })?;
+            let total_bytes: u64 = extracted
+                .iter()
+                .filter_map(|p| std::fs::metadata(p).ok().map(|m| m.len()))
+                .sum();
+            (
+                "nx6r",
+                out_dir.to_string_lossy().into_owned(),
+                total_bytes,
+                extracted.len() as u64,
+                true,
+            )
+        } else if &head[..5] == crate::solid_archive::MAGIC
             || (&head[..4] == b"NXS\x00" && head[4] == format_v2::VERSION)
         {
             // SOLID v6 (legacy NXS6\n) OR new NXS v2 (NXS\x00 +
@@ -2320,6 +2355,22 @@ pub fn decompress_bytes(input: &[u8]) -> ApiResult<DecompressResult> {
     }
 
     let start = Instant::now();
+    if input.len() >= 5 && &input[..4] == b"NXS\x00" && input[4] == format_v2::VERSION {
+        let (entries, solid) = crate::solid_archive::decompress(input)
+            .map_err(|e| ApiError::new("solid.decompress_failed", e))?;
+        let first = entries.first().ok_or_else(|| {
+            ApiError::new("decompress.empty", "archive contains no entries")
+        })?;
+        let off = first.solid_offset as usize;
+        let end = off + first.pre_size as usize;
+        let data = solid[off..end].to_vec();
+        let decompress_time_ms = start.elapsed().as_secs_f64() * 1000.0;
+        return Ok(DecompressResult {
+            size: data.len() as u64,
+            decompress_time_ms,
+            data,
+        });
+    }
     // Sprint 5.6.4: codec::decompress now returns Result
     // directly. Still wrap with catch_unwind as a safety net for
     // any other panics deeper in the decode path.

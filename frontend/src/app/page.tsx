@@ -102,7 +102,48 @@ export default function Home() {
         // path will compile swc_core on demand anyway.
       },
     );
-  }, []);
+
+    // Open archive directly when launched via Windows file association
+    w.__TAURI_INTERNALS__
+      .invoke("get_launch_file_cmd", {})
+      .then((launchPath: string | null) => {
+        if (launchPath) {
+          handleDropPath(launchPath, "archive");
+        }
+      })
+      .catch(() => {});
+
+    // Check GitHub Releases automatically on startup and notify
+    w.__TAURI_INTERNALS__
+      .invoke("check_github_update_cmd", {})
+      .then((info: { has_update?: boolean; latest_version?: string; current_version?: string }) => {
+        if (info?.has_update && info.latest_version) {
+          setUpdateBanner({
+            version: info.latest_version,
+            current: info.current_version || "0.1.3",
+          });
+          toast.info(`Nueva versión v${info.latest_version} de NexusCompress disponible`);
+        }
+      })
+      .catch(() => {});
+  }, [handleDropPath]);
+
+  const [updateBanner, setUpdateBanner] = useState<{ version: string; current: string } | null>(null);
+  const [updatingApp, setUpdatingApp] = useState(false);
+  const handleInstallUpdate = useCallback(async () => {
+    const w = window as any;
+    if (!w.__TAURI_INTERNALS__?.invoke || updatingApp) return;
+    setUpdatingApp(true);
+    toast.info("Descargando última versión de NexusCompress...");
+    try {
+      await w.__TAURI_INTERNALS__.invoke("download_and_install_update_cmd", {});
+      toast.info("Instalador iniciado. Completa el asistente para actualizar.");
+    } catch (err: any) {
+      toast.info(`Error al actualizar: ${String(err)}`);
+    } finally {
+      setUpdatingApp(false);
+    }
+  }, [updatingApp]);
 
   const onNavigate = useCallback((v: View) => {
     setView(v);
@@ -170,6 +211,32 @@ export default function Home() {
       </div>
 
       <NeoTopBar view={view} onNavigate={onNavigate} onOpenPalette={() => setPaletteOpen(true)} />
+
+      {updateBanner && (
+        <div className="relative z-20 flex items-center justify-between gap-3 border-b border-cyan-500/30 bg-cyan-500/10 px-4 py-2 text-xs text-cyan-100 backdrop-blur">
+          <span>
+            Nueva versión <strong>v{updateBanner.version}</strong> disponible (instalada v{updateBanner.current}).
+          </span>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              disabled={updatingApp}
+              onClick={handleInstallUpdate}
+              className="rounded-lg bg-cyan-500 px-3 py-1 font-bold text-black transition hover:bg-cyan-400 disabled:opacity-50"
+            >
+              {updatingApp ? "Descargando..." : "Descargar e instalar"}
+            </button>
+            <button
+              type="button"
+              onClick={() => setUpdateBanner(null)}
+              className="rounded px-1.5 py-0.5 text-cyan-200/70 hover:text-white"
+              aria-label="Cerrar aviso"
+            >
+              ✕
+            </button>
+          </div>
+        </div>
+      )}
 
       {/* Sprint 5.6.29: keyed wrapper re-mounts on view change so the
           `animate-fade-in` keyframe plays on every navigation. */}

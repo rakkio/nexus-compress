@@ -2025,3 +2025,76 @@ pub async fn join_multipart_file_cmd(first_part_path: String) -> Result<String, 
     .await
     .map_err(|e| format!("join: {}", e))?
 }
+
+#[tauri::command]
+pub fn get_launch_file_cmd() -> Option<String> {
+    const ARCHIVE_EXTS: &[&str] = &["nxs", "nxs6", "nx6r", "nxar", "nxe", "nxr", "zip", "7z", "rar", "lz"];
+    for arg in std::env::args().skip(1) {
+        if arg.starts_with('-') {
+            continue;
+        }
+        let p = Path::new(&arg);
+        if p.is_file() {
+            let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase();
+            if ARCHIVE_EXTS.contains(&ext.as_str()) {
+                return Some(arg);
+            }
+        }
+    }
+    None
+}
+
+#[tauri::command]
+pub async fn download_and_install_update_cmd() -> Result<String, String> {
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(180))
+        .user_agent("NexusCompress-Updater/1.0")
+        .build()
+        .map_err(|e| format!("http client: {}", e))?;
+
+    let rel_url = "https://api.github.com/repos/rakkio/nexus-compress/releases/latest";
+    let resp = client.get(rel_url).send().await.map_err(|e| format!("fetch release: {}", e))?;
+    if !resp.status().is_success() {
+        return Err(format!("GitHub API HTTP {}", resp.status()));
+    }
+    let json: serde_json::Value = resp.json().await.map_err(|e| format!("parse json: {}", e))?;
+    let assets = json.get("assets").and_then(|a| a.as_array()).ok_or("No release assets found")?;
+
+    let target_asset = assets
+        .iter()
+        .find(|a| {
+            let n = a.get("name").and_then(|v| v.as_str()).unwrap_or("").to_lowercase();
+            n.ends_with("-setup.exe") || n.ends_with(".msi")
+        })
+        .ok_or("No Windows installer asset found in latest release")?;
+
+    let dl_url = target_asset
+        .get("browser_download_url")
+        .and_then(|v| v.as_str())
+        .ok_or("Missing browser_download_url")?;
+    let file_name = target_asset
+        .get("name")
+        .and_then(|v| v.as_str())
+        .unwrap_or("NexusCompress-setup.exe");
+
+    let bytes = client
+        .get(dl_url)
+        .send()
+        .await
+        .map_err(|e| format!("download installer: {}", e))?
+        .bytes()
+        .await
+        .map_err(|e| format!("read installer bytes: {}", e))?;
+
+    let dest = std::env::temp_dir().join(file_name);
+    std::fs::write(&dest, &bytes).map_err(|e| format!("save installer: {}", e))?;
+
+    #[cfg(target_os = "windows")]
+    {
+        std::process::Command::new(&dest)
+            .spawn()
+            .map_err(|e| format!("launch installer: {}", e))?;
+    }
+
+    Ok(dest.to_string_lossy().into_owned())
+}

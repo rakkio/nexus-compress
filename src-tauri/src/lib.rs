@@ -93,6 +93,8 @@ pub fn run() {
             commands::open_external_url_cmd,
             commands::split_archive_file_cmd,
             commands::join_multipart_file_cmd,
+            commands::get_launch_file_cmd,
+            commands::download_and_install_update_cmd,
         ])
         .setup(|app| {
             // Sprint 5.7.31 — explicit window-position fix.
