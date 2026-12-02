@@ -116,8 +116,23 @@ pub struct ArchiveEntry {
     pub is_dir: bool,
 }
 
-/// Detect archive format by extension.
+/// Detect archive format by magic header first, falling back to extension.
 pub fn detect_format(path: &Path) -> Result<&'static str, String> {
+    if let Ok(mut f) = std::fs::File::open(path) {
+        use std::io::Read;
+        let mut head = [0u8; 8];
+        if let Ok(n) = f.read(&mut head) {
+            if n >= 4 && &head[..4] == b"NX6R" {
+                return Ok("nx6r");
+            }
+            if (n >= 5 && &head[..5] == nexus_compress::solid_archive::MAGIC)
+                || (n >= 5 && &head[..4] == b"NXS\x00" && head[4] == nexus_compress::format_v2::VERSION)
+            {
+                return Ok("solid");
+            }
+        }
+    }
+
     let ext = path
         .extension()
         .and_then(|e| e.to_str())
@@ -125,13 +140,10 @@ pub fn detect_format(path: &Path) -> Result<&'static str, String> {
         .to_ascii_lowercase();
     match ext.as_str() {
         "tar" => Ok("tar"),
-        // .nxs6 / .nxs (V6Solid) carry their central directory
-        // at the FRONT of the file (MAGIC + version + count +
-        // per-entry header). parse_toc reads it without LZMA-
-        // decompressing the payload.
+        "nx6r" => Ok("nx6r"),
         "nxs6" | "nxs" => Ok("solid"),
         _ => Err(format!(
-            "unsupported archive format: .{} (supported: .tar, .nxs6)",
+            "unsupported archive format: .{} (supported: .tar, .nxs6, .nx6r, .nxs)",
             ext
         )),
     }
@@ -144,6 +156,7 @@ pub fn list_entries(path: &Path) -> Result<Vec<ArchiveEntry>, String> {
     match detect_format(path)? {
         "tar" => list_tar_entries(path),
         "solid" => list_solid_entries(path),
+        "nx6r" => list_nx6r_entries(path),
         other => Err(format!("unsupported format: {}", other)),
     }
 }
@@ -157,6 +170,13 @@ pub fn list_paginated(path: &Path, offset: usize, limit: usize) -> Result<PageRe
     match detect_format(path)? {
         "tar" => list_tar_paginated(path, offset, limit),
         "solid" => list_solid_paginated(path, offset, limit),
+        "nx6r" => {
+            let all = list_nx6r_entries(path)?;
+            let end = offset.saturating_add(limit).min(all.len());
+            let has_more = end < all.len();
+            let entries = if offset < all.len() { all[offset..end].to_vec() } else { Vec::new() };
+            Ok(PageResult { entries, has_more })
+        }
         other => Err(format!("unsupported format: {}", other)),
     }
 }
@@ -180,8 +200,29 @@ pub fn extract_entries(
     match detect_format(path)? {
         "tar" => extract_tar_entries(path, output_dir, selected),
         "solid" => extract_solid_entries(path, output_dir, selected),
+        "nx6r" => {
+            let extracted = nexus_compress::nx6r::unpack_nx6r(path, output_dir)
+                .map_err(|e| format!("unpack nx6r: {}", e))?;
+            Ok(extracted
+                .into_iter()
+                .map(|p| p.to_string_lossy().into_owned())
+                .collect())
+        }
         other => Err(format!("unsupported format: {}", other)),
     }
+}
+
+fn list_nx6r_entries(path: &Path) -> Result<Vec<ArchiveEntry>, String> {
+    let info = nexus_compress::nx6r::read_info(path).map_err(|e| format!("read nx6r info: {}", e))?;
+    Ok(info
+        .toc_entries
+        .into_iter()
+        .map(|e| ArchiveEntry {
+            name: e.name,
+            size: e.original_size,
+            is_dir: false,
+        })
+        .collect())
 }
 
 // --- tar -----------------------------------------------------------------
