@@ -130,6 +130,9 @@ pub fn detect_format(path: &Path) -> Result<&'static str, String> {
             {
                 return Ok("solid");
             }
+            if n >= 2 && head[0] == 0x05 && (head[1] == 0xfd || head[1] == 0x5d) {
+                return Ok("single_v5");
+            }
         }
     }
 
@@ -157,6 +160,23 @@ pub fn list_entries(path: &Path) -> Result<Vec<ArchiveEntry>, String> {
         "tar" => list_tar_entries(path),
         "solid" => list_solid_entries(path),
         "nx6r" => list_nx6r_entries(path),
+        "single_v5" => {
+            let stem = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("output");
+            let name = if stem.to_ascii_lowercase().ends_with(".manifest") {
+                format!("{}.json", stem)
+            } else {
+                format!("{}.out", stem)
+            };
+            let size = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+            Ok(vec![ArchiveEntry {
+                name,
+                size,
+                is_dir: false,
+            }])
+        }
         other => Err(format!("unsupported format: {}", other)),
     }
 }

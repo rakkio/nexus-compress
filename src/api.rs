@@ -737,6 +737,67 @@ pub struct DecompressTargetResult {
 ///
 /// `progress` is called per-file as the restore lands on disk so
 /// the GUI can drive a WinRAR-style progress bar.
+fn sniff_extension_from_bytes(data: &[u8]) -> Option<&'static str> {
+    if data.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return Some("png");
+    }
+    if data.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        return Some("jpg");
+    }
+    if data.starts_with(b"%PDF-") {
+        return Some("pdf");
+    }
+    if data.starts_with(b"PK\x03\x04") {
+        return Some("zip");
+    }
+    if data.starts_with(b"7z\xBC\xAF\x27\x1C") {
+        return Some("7z");
+    }
+    if data.starts_with(b"MZ") {
+        return Some("exe");
+    }
+    let first_non_ws = data.iter().copied().find(|b| !b.is_ascii_whitespace());
+    let last_non_ws = data.iter().rev().copied().find(|b| !b.is_ascii_whitespace());
+    if ((first_non_ws == Some(b'{') && last_non_ws == Some(b'}'))
+        || (first_non_ws == Some(b'[') && last_non_ws == Some(b']')))
+        && std::str::from_utf8(data).is_ok()
+    {
+        return Some("json");
+    }
+    if data.starts_with(b"<?xml") {
+        return Some("xml");
+    }
+    None
+}
+
+fn resolve_single_file_out_path(
+    output_dir: Option<&Path>,
+    parent: &Path,
+    stem: &str,
+    data: &[u8],
+) -> std::path::PathBuf {
+    let lower_stem = stem.to_ascii_lowercase();
+    let known_stem_ext = Path::new(stem)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| !e.eq_ignore_ascii_case("manifest"))
+        .unwrap_or(false);
+
+    let filename = if known_stem_ext {
+        stem.to_string()
+    } else if let Some(ext) = sniff_extension_from_bytes(data) {
+        format!("{}.{}", stem, ext)
+    } else if lower_stem.ends_with(".manifest") {
+        format!("{}.json", stem)
+    } else {
+        format!("{}.out", stem)
+    };
+    match output_dir {
+        Some(d) => d.join(filename),
+        None => parent.join(filename),
+    }
+}
+
 pub fn decompress_target_with_progress<P>(
     input_path: &Path,
     output_dir: Option<&Path>,
@@ -1073,10 +1134,7 @@ where
                     eta_ms: 0,
                 }.with_estimates(start));
             })?;
-            let out_path = match output_dir {
-                Some(d) => d.join(format!("{}.out", stem)),
-                None => parent.join(format!("{}.out", stem)),
-            };
+            let out_path = resolve_single_file_out_path(output_dir, &parent, &stem, &out.data);
             std::fs::write(&out_path, &out.data).map_err(|e| {
                 ApiError::new(
                     "decompress.write_failed",
@@ -1120,10 +1178,7 @@ where
             let out = engine::decompress_any(&bytes).map_err(|e| {
                 ApiError::new("decompress.lzma_failed", format!("lzma decode: {}", e))
             })?;
-            let out_path = match output_dir {
-                Some(d) => d.join(format!("{}.out", stem)),
-                None => parent.join(format!("{}.out", stem)),
-            };
+            let out_path = resolve_single_file_out_path(output_dir, &parent, &stem, &out);
             std::fs::write(&out_path, &out).map_err(|e| {
                 ApiError::new(
                     "decompress.write_failed",
