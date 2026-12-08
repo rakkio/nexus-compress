@@ -385,6 +385,265 @@ where
     Ok((result, archive))
 }
 
+struct SplitVolumeWriter {
+    output_base: PathBuf,
+    split_bytes: Option<usize>,
+    part_idx: usize,
+    written_in_part: usize,
+    writer: Option<io::BufWriter<fs::File>>,
+}
+
+impl SplitVolumeWriter {
+    fn new(output_base: &Path, split_mb: Option<usize>) -> io::Result<Self> {
+        let split_bytes = split_mb
+            .filter(|&mb| mb > 0)
+            .map(|mb| mb.saturating_mul(1024 * 1024));
+        if let Some(parent) = output_base.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)?;
+            }
+        }
+        if split_bytes.is_some() {
+            let _ = fs::remove_file(output_base);
+        }
+        let mut sw = Self {
+            output_base: output_base.to_path_buf(),
+            split_bytes,
+            part_idx: 1,
+            written_in_part: 0,
+            writer: None,
+        };
+        sw.open_current_part()?;
+        Ok(sw)
+    }
+
+    fn part_path(&self, idx: usize) -> PathBuf {
+        PathBuf::from(format!("{}.{:03}", self.output_base.display(), idx))
+    }
+
+    fn open_current_part(&mut self) -> io::Result<()> {
+        if let Some(mut prev) = self.writer.take() {
+            prev.flush()?;
+        }
+        let path = if self.split_bytes.is_some() {
+            self.part_path(self.part_idx)
+        } else {
+            self.output_base.clone()
+        };
+        let file = fs::File::create(path)?;
+        self.writer = Some(io::BufWriter::with_capacity(1024 * 1024, file));
+        self.written_in_part = 0;
+        Ok(())
+    }
+
+    fn finish(mut self) -> io::Result<usize> {
+        if let Some(mut w) = self.writer.take() {
+            w.flush()?;
+        }
+        if self.split_bytes.is_some() && self.part_idx == 1 {
+            let first = self.part_path(1);
+            if first.exists() {
+                fs::rename(first, &self.output_base)?;
+            }
+            return Ok(0);
+        }
+        Ok(if self.split_bytes.is_some() {
+            self.part_idx
+        } else {
+            0
+        })
+    }
+}
+
+impl Write for SplitVolumeWriter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        match self.split_bytes {
+            None => {
+                let w = self
+                    .writer
+                    .as_mut()
+                    .ok_or_else(|| io::Error::new(io::ErrorKind::BrokenPipe, "writer closed"))?;
+                w.write_all(buf)?;
+                Ok(buf.len())
+            }
+            Some(limit) => {
+                let mut offset = 0;
+                while offset < buf.len() {
+                    if self.written_in_part >= limit {
+                        self.part_idx += 1;
+                        self.open_current_part()?;
+                    }
+                    let room = limit - self.written_in_part;
+                    let take = (buf.len() - offset).min(room);
+                    let w = self.writer.as_mut().ok_or_else(|| {
+                        io::Error::new(io::ErrorKind::BrokenPipe, "writer closed")
+                    })?;
+                    w.write_all(&buf[offset..offset + take])?;
+                    self.written_in_part += take;
+                    offset += take;
+                }
+                Ok(buf.len())
+            }
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        if let Some(w) = self.writer.as_mut() {
+            w.flush()?;
+        }
+        Ok(())
+    }
+}
+
+/// Streaming + multi-threaded NXAR directory compressor.
+///
+/// Compresses files in bounded parallel batches (using rayon) and streams
+/// the NXAR v1 container directly to `output` (or `output.001`, `output.002`, ...
+/// when `split_mb` is set). Peak memory stays bounded regardless of total
+/// directory size, avoiding OOM on multi-gigabyte games.
+pub fn compress_directory_to_path(
+    root: &Path,
+    output: &Path,
+    split_mb: Option<usize>,
+) -> Result<(DirectoryResult, usize), String> {
+    use rayon::prelude::*;
+
+    let files = walk(root).map_err(|e| format!("walk failed: {}", e))?;
+    if files.is_empty() {
+        return Err("directory is empty (no regular files)".into());
+    }
+    if files.len() > u32::MAX as usize {
+        return Err("too many files for NXAR v1".into());
+    }
+
+    let total_start = Instant::now();
+    let mut writer =
+        SplitVolumeWriter::new(output, split_mb).map_err(|e| format!("create output: {}", e))?;
+    writer
+        .write_all(NXAR_MAGIC)
+        .map_err(|e| format!("write header: {}", e))?;
+    writer
+        .write_all(&[NXAR_VERSION, 0, 0, 0])
+        .map_err(|e| format!("write header: {}", e))?;
+    writer
+        .write_all(&(files.len() as u32).to_le_bytes())
+        .map_err(|e| format!("write header: {}", e))?;
+
+    let mut entries: Vec<ArchiveEntry> = Vec::with_capacity(files.len());
+    let mut total_original: u64 = 0;
+    let mut total_compressed: u64 = 0;
+
+    // Partition files into bounded batches (<= 64 MB input or <= 32 files per batch;
+    // files larger than 64 MB run in their own batch and parallelize internally via CDC).
+    const BATCH_MAX_BYTES: u64 = 64 * 1024 * 1024;
+    const BATCH_MAX_FILES: usize = 32;
+    let mut idx = 0usize;
+    while idx < files.len() {
+        let mut batch_bytes: u64 = 0;
+        let start = idx;
+        while idx < files.len() {
+            let fsize = fs::metadata(&files[idx]).map(|m| m.len()).unwrap_or(0);
+            if idx > start && (idx - start >= BATCH_MAX_FILES || batch_bytes + fsize > BATCH_MAX_BYTES)
+            {
+                break;
+            }
+            batch_bytes = batch_bytes.saturating_add(fsize);
+            idx += 1;
+            if fsize >= BATCH_MAX_BYTES {
+                break;
+            }
+        }
+
+        let batch = &files[start..idx];
+        let compressed_batch: Vec<Result<(ArchiveEntry, Vec<u8>), String>> = batch
+            .par_iter()
+            .map(|abs| {
+                let rel = abs
+                    .strip_prefix(root)
+                    .unwrap_or(abs)
+                    .components()
+                    .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                    .collect::<Vec<_>>()
+                    .join("/");
+                if rel.len() > u16::MAX as usize {
+                    return Err(format!("path too long: {}", rel));
+                }
+                let t0 = Instant::now();
+                match read_file(abs) {
+                    Ok(bytes) => {
+                        let original_size = bytes.len() as u64;
+                        let compressed = crate::codec::compress(&bytes);
+                        drop(bytes);
+                        let compressed_size = compressed.len() as u64;
+                        let dt = t0.elapsed().as_secs_f64() * 1000.0;
+                        Ok((
+                            ArchiveEntry {
+                                path: rel,
+                                original_size,
+                                compressed_size,
+                                compress_time_ms: dt,
+                            },
+                            compressed,
+                        ))
+                    }
+                    Err(_) => Ok((
+                        ArchiveEntry {
+                            path: rel,
+                            original_size: 0,
+                            compressed_size: 0,
+                            compress_time_ms: 0.0,
+                        },
+                        Vec::new(),
+                    )),
+                }
+            })
+            .collect();
+
+        for item in compressed_batch {
+            let (entry, payload) = item?;
+            let name = entry.path.as_bytes();
+            writer
+                .write_all(&(name.len() as u16).to_le_bytes())
+                .map_err(|e| format!("write entry: {}", e))?;
+            writer
+                .write_all(name)
+                .map_err(|e| format!("write entry: {}", e))?;
+            writer
+                .write_all(&entry.original_size.to_le_bytes())
+                .map_err(|e| format!("write entry: {}", e))?;
+            writer
+                .write_all(&entry.compressed_size.to_le_bytes())
+                .map_err(|e| format!("write entry: {}", e))?;
+            writer
+                .write_all(&payload)
+                .map_err(|e| format!("write payload: {}", e))?;
+            total_original += entry.original_size;
+            total_compressed += entry.compressed_size;
+            entries.push(entry);
+        }
+    }
+
+    let volume_count = writer
+        .finish()
+        .map_err(|e| format!("finalize output: {}", e))?;
+    let total_time = total_start.elapsed().as_secs_f64() * 1000.0;
+    let aggregate_ratio = if total_compressed == 0 {
+        0.0
+    } else {
+        total_original as f64 / total_compressed as f64
+    };
+    let result = DirectoryResult {
+        root: root.to_string_lossy().into_owned(),
+        n_files: entries.len() as u64,
+        total_original_size: total_original,
+        total_compressed_size: total_compressed,
+        aggregate_ratio,
+        total_time_ms: total_time,
+        entries,
+    };
+    Ok((result, volume_count))
+}
+
 /// Decompress an NXAR archive into `output_dir`.
 ///
 /// Each entry's path (relative to the archive root) is created
@@ -851,6 +1110,49 @@ mod tests {
                 .any(|p| p.starts_with("data__1/") && p.ends_with("b.txt")),
             "missing data__1/b.txt in {:?}",
             paths
+        );
+    }
+
+    #[test]
+    fn streaming_split_directory_roundtrips() {
+        let src = tempfile::tempdir().unwrap();
+        let dst = tempfile::tempdir().unwrap();
+        let out_dir = tempfile::tempdir().unwrap();
+
+        let payload_a = vec![b'A'; 700 * 1024];
+        let payload_b = b"hello streaming nxar world\n".repeat(4000);
+        std::fs::write(src.path().join("a.bin"), &payload_a).unwrap();
+        std::fs::create_dir_all(src.path().join("sub")).unwrap();
+        std::fs::write(src.path().join("sub/b.txt"), &payload_b).unwrap();
+
+        let out_base = out_dir.path().join("game.nxar");
+        // 1 MB split -> forces 1 or more volumes or clean rename on single volume.
+        let (res, _vols) = compress_directory_to_path(src.path(), &out_base, Some(1)).unwrap();
+        assert_eq!(res.n_files, 2);
+
+        let part1 = out_dir.path().join("game.nxar.001");
+        let combined = if part1.exists() {
+            let mut buf = Vec::new();
+            let mut idx = 1usize;
+            loop {
+                let p = out_dir.path().join(format!("game.nxar.{:03}", idx));
+                if !p.exists() {
+                    break;
+                }
+                buf.extend_from_slice(&std::fs::read(&p).unwrap());
+                idx += 1;
+            }
+            buf
+        } else {
+            std::fs::read(&out_base).unwrap()
+        };
+
+        let dec = decompress_directory(&combined, dst.path()).unwrap();
+        assert_eq!(dec.n_files, 2);
+        assert_eq!(std::fs::read(dst.path().join("a.bin")).unwrap(), payload_a);
+        assert_eq!(
+            std::fs::read(dst.path().join("sub/b.txt")).unwrap(),
+            payload_b
         );
     }
 }

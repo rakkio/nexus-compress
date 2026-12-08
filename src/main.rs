@@ -335,24 +335,32 @@ fn main() {
                         ms,
                     );
                 } else {
-                    // Per-file NXAR archive (lossless v4).
+                    // Per-file NXAR archive (lossless v4, streaming + parallel).
                     if backend.is_some() {
                         eprintln!("warn: --backend is ignored for directory compression (NXAR uses v4 per-file)");
                     }
-                    let (result, archive) = nexus_compress::api::compress_directory(
+                    let (result, volumes) = nexus_compress::nxar::compress_directory_to_path(
                         input,
-                        nexus_compress::api::CompressionLevel::Fast,
+                        Path::new(output),
+                        split_mb,
                     )
                     .expect("compress directory");
-                    write_output_maybe_split(output, &archive, split_mb);
+                    if volumes > 1 {
+                        eprintln!(
+                            "split into {} volume(s) ({} MB each max)",
+                            volumes,
+                            split_mb.unwrap_or(0)
+                        );
+                    }
                     eprintln!(
-                        "{} -> {} ({:.2}x), {} files, {} bytes -> {} bytes",
+                        "{} -> {} ({:.2}x), {} files, {} bytes -> {} bytes ({:.0} ms)",
                         positional[1],
                         output,
                         result.aggregate_ratio,
                         result.n_files,
                         result.total_original_size,
-                        result.total_compressed_size
+                        result.total_compressed_size,
+                        result.total_time_ms
                     );
                 }
             } else {
