@@ -128,13 +128,27 @@ const SAMPLE_BYTES: usize = 64 * 1024;
 /// alone once Random is ruled out. We keep it in the signature so
 /// a future heuristic (e.g. content-sniff for `.bin` files that
 /// are actually text) can use it without a breaking change.
-fn pick_preprocessor(name: &str, _bytes: &[u8], is_random: bool) -> Preprocessor {
+fn pick_preprocessor(name: &str, bytes: &[u8], is_random: bool) -> Preprocessor {
     // Content-aware override: if the caller already determined the
-    // sample is Random, force Raw regardless of the extension
-    // (a `.bin` holding JPEGs would otherwise get minified for
-    // nothing).
+    // sample is Random, force Raw regardless of the extension.
     if is_random {
         return Preprocessor::Raw;
+    }
+    // Binary-safety guard: PE executables, DLLs, and game assets often
+    // have low-entropy headers or zero-padded sections that do NOT
+    // classify as Random, so running Conservative text minify on them
+    // would corrupt binary bytes. Reject anything with NUL bytes or
+    // invalid UTF-8 in the sample window.
+    if !bytes.is_empty() {
+        let sample = &bytes[..bytes.len().min(SAMPLE_BYTES)];
+        if sample.contains(&0) {
+            return Preprocessor::Raw;
+        }
+        if let Err(e) = std::str::from_utf8(sample) {
+            if e.error_len().is_some() {
+                return Preprocessor::Raw;
+            }
+        }
     }
     let ext = std::path::Path::new(name)
         .extension()
@@ -143,7 +157,14 @@ fn pick_preprocessor(name: &str, _bytes: &[u8], is_random: bool) -> Preprocessor
         .unwrap_or_default();
     match ext.as_str() {
         "js" | "jsx" | "mjs" | "cjs" | "ts" | "tsx" => Preprocessor::SwcAst,
-        _ => Preprocessor::Conservative,
+        "json" | "jsonc" | "css" | "scss" | "html" | "htm" | "xml" | "svg"
+        | "yaml" | "yml" | "toml" | "ini" | "cfg" | "conf" | "txt" | "md"
+        | "markdown" | "rs" | "py" | "c" | "h" | "cpp" | "hpp" | "cs"
+        | "java" | "go" | "rb" | "php" | "sh" | "bash" | "ps1" | "sql"
+        | "lua" | "shader" | "hlsl" | "glsl" | "csv" | "tsv" | "log" => {
+            Preprocessor::Conservative
+        }
+        _ => Preprocessor::Raw,
     }
 }
 
@@ -2607,6 +2628,24 @@ mod tests {
         let json = br#"{"users":[{"id":1,"name":"alice"}]}"#.repeat(50);
         let pre = pick_preprocessor("data.json", &json, false);
         assert_eq!(pre, Preprocessor::Conservative);
+    }
+
+    #[test]
+    fn pick_preprocessor_forces_raw_for_executables_and_binaries() {
+        let pe_stub = b"MZ\x90\x00\x03\x00\x00\x00// comment-like bytes\n";
+        assert_eq!(
+            pick_preprocessor("Game.exe", pe_stub, false),
+            Preprocessor::Raw
+        );
+        assert_eq!(
+            pick_preprocessor("engine.dll", pe_stub, false),
+            Preprocessor::Raw
+        );
+        // Even with a text extension, NUL bytes force Raw.
+        assert_eq!(
+            pick_preprocessor("fake.json", b"{\x00\"a\": 1}", false),
+            Preprocessor::Raw
+        );
     }
 
     #[test]
