@@ -39,6 +39,8 @@ use std::time::Instant;
 
 const NXAR_MAGIC: &[u8; 4] = b"NXAR";
 const NXAR_VERSION: u8 = 0x01;
+const NXAR_VERSION_STREAM: u8 = 0x02;
+const STREAM_CHUNK_BYTES: usize = 8 * 1024 * 1024;
 
 /// Per-file entry in the archive.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -495,6 +497,80 @@ impl Write for SplitVolumeWriter {
     }
 }
 
+/// Streaming reader across single or `.001`/`.002`/… split NXAR volumes.
+pub struct SplitVolumeReader {
+    base: PathBuf,
+    split_mode: bool,
+    part_idx: usize,
+    reader: Option<io::BufReader<fs::File>>,
+}
+
+impl SplitVolumeReader {
+    pub fn open(path: &Path) -> io::Result<Self> {
+        let s = path.to_string_lossy();
+        let (base, split_mode, start_idx) = if let Some(dot) = s.rfind('.') {
+            let ext = &s[dot + 1..];
+            if ext.len() == 3 && ext.chars().all(|c| c.is_ascii_digit()) {
+                let idx = ext.parse::<usize>().unwrap_or(1).max(1);
+                (PathBuf::from(&s[..dot]), true, idx)
+            } else {
+                let p1 = PathBuf::from(format!("{}.001", s));
+                if !path.exists() && p1.exists() {
+                    (path.to_path_buf(), true, 1)
+                } else {
+                    (path.to_path_buf(), false, 1)
+                }
+            }
+        } else {
+            let p1 = PathBuf::from(format!("{}.001", s));
+            if !path.exists() && p1.exists() {
+                (path.to_path_buf(), true, 1)
+            } else {
+                (path.to_path_buf(), false, 1)
+            }
+        };
+
+        let first_path = if split_mode {
+            PathBuf::from(format!("{}.{:03}", base.to_string_lossy(), start_idx))
+        } else {
+            base.clone()
+        };
+        let file = fs::File::open(first_path)?;
+        Ok(Self {
+            base,
+            split_mode,
+            part_idx: start_idx,
+            reader: Some(io::BufReader::with_capacity(1024 * 1024, file)),
+        })
+    }
+}
+
+impl Read for SplitVolumeReader {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        loop {
+            let Some(r) = self.reader.as_mut() else {
+                return Ok(0);
+            };
+            let n = r.read(buf)?;
+            if n > 0 {
+                return Ok(n);
+            }
+            if !self.split_mode {
+                self.reader = None;
+                return Ok(0);
+            }
+            self.part_idx += 1;
+            let next_path = PathBuf::from(format!("{}.{:03}", self.base.to_string_lossy(), self.part_idx));
+            if !next_path.exists() {
+                self.reader = None;
+                return Ok(0);
+            }
+            let file = fs::File::open(next_path)?;
+            self.reader = Some(io::BufReader::with_capacity(1024 * 1024, file));
+        }
+    }
+}
+
 /// Streaming + multi-threaded NXAR directory compressor.
 ///
 /// Compresses files in bounded parallel batches (using rayon) and streams
@@ -523,7 +599,7 @@ pub fn compress_directory_to_path(
         .write_all(NXAR_MAGIC)
         .map_err(|e| format!("write header: {}", e))?;
     writer
-        .write_all(&[NXAR_VERSION, 0, 0, 0])
+        .write_all(&[NXAR_VERSION_STREAM, 0, 0, 0])
         .map_err(|e| format!("write header: {}", e))?;
     writer
         .write_all(&(files.len() as u32).to_le_bytes())
@@ -533,25 +609,119 @@ pub fn compress_directory_to_path(
     let mut total_original: u64 = 0;
     let mut total_compressed: u64 = 0;
 
-    // Partition files into bounded batches (<= 64 MB input or <= 32 files per batch;
-    // files larger than 64 MB run in their own batch and parallelize internally via CDC).
+    // Partition small files (<= STREAM_CHUNK_BYTES) into bounded parallel batches
+    // (<= 64 MB or <= 32 files). Large files (> 8 MB) stream in 8 MB chunks with
+    // up to 4 chunks in flight so peak RAM stays under ~128 MB regardless of file size.
     const BATCH_MAX_BYTES: u64 = 64 * 1024 * 1024;
     const BATCH_MAX_FILES: usize = 32;
+    const MAX_CHUNKS_IN_FLIGHT: usize = 4;
     let mut idx = 0usize;
     while idx < files.len() {
+        let first_size = fs::metadata(&files[idx]).map(|m| m.len()).unwrap_or(0);
+        if first_size > STREAM_CHUNK_BYTES as u64 {
+            let abs = &files[idx];
+            idx += 1;
+            let rel = abs
+                .strip_prefix(root)
+                .unwrap_or(abs)
+                .components()
+                .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+                .join("/");
+            if rel.len() > u16::MAX as usize {
+                return Err(format!("path too long: {}", rel));
+            }
+            let t0 = Instant::now();
+            let name = rel.as_bytes();
+            let file = fs::File::open(abs).map_err(|e| format!("open {}: {}", rel, e))?;
+            let orig_size = file.metadata().map(|m| m.len()).unwrap_or(0);
+            writer
+                .write_all(&(name.len() as u16).to_le_bytes())
+                .map_err(|e| format!("write entry: {}", e))?;
+            writer
+                .write_all(name)
+                .map_err(|e| format!("write entry: {}", e))?;
+            writer
+                .write_all(&orig_size.to_le_bytes())
+                .map_err(|e| format!("write entry: {}", e))?;
+
+            let mut reader = io::BufReader::with_capacity(1024 * 1024, file);
+            let mut file_compressed: u64 = 0;
+            loop {
+                let mut raw_chunks: Vec<Vec<u8>> = Vec::with_capacity(MAX_CHUNKS_IN_FLIGHT);
+                for _ in 0..MAX_CHUNKS_IN_FLIGHT {
+                    let mut buf = vec![0u8; STREAM_CHUNK_BYTES];
+                    let mut filled = 0usize;
+                    while filled < STREAM_CHUNK_BYTES {
+                        let n = reader
+                            .read(&mut buf[filled..])
+                            .map_err(|e| format!("read {}: {}", rel, e))?;
+                        if n == 0 {
+                            break;
+                        }
+                        filled += n;
+                    }
+                    if filled == 0 {
+                        break;
+                    }
+                    buf.truncate(filled);
+                    raw_chunks.push(buf);
+                }
+                if raw_chunks.is_empty() {
+                    break;
+                }
+                let comp_chunks: Vec<(u32, Vec<u8>)> = raw_chunks
+                    .into_par_iter()
+                    .map(|raw| {
+                        let ulen = raw.len() as u32;
+                        let comp = crate::codec::compress(&raw);
+                        (ulen, comp)
+                    })
+                    .collect();
+                for (ulen, comp) in comp_chunks {
+                    let clen = comp.len() as u32;
+                    writer
+                        .write_all(&ulen.to_le_bytes())
+                        .map_err(|e| format!("write chunk header: {}", e))?;
+                    writer
+                        .write_all(&clen.to_le_bytes())
+                        .map_err(|e| format!("write chunk header: {}", e))?;
+                    writer
+                        .write_all(&comp)
+                        .map_err(|e| format!("write chunk payload: {}", e))?;
+                    file_compressed += clen as u64;
+                }
+            }
+            // End-of-file chunk sentinel (uncompressed_len = 0).
+            writer
+                .write_all(&0u32.to_le_bytes())
+                .map_err(|e| format!("write eof sentinel: {}", e))?;
+
+            let dt = t0.elapsed().as_secs_f64() * 1000.0;
+            total_original += orig_size;
+            total_compressed += file_compressed;
+            entries.push(ArchiveEntry {
+                path: rel,
+                original_size: orig_size,
+                compressed_size: file_compressed,
+                compress_time_ms: dt,
+            });
+            continue;
+        }
+
         let mut batch_bytes: u64 = 0;
         let start = idx;
         while idx < files.len() {
             let fsize = fs::metadata(&files[idx]).map(|m| m.len()).unwrap_or(0);
+            if fsize > STREAM_CHUNK_BYTES as u64 {
+                break;
+            }
             if idx > start && (idx - start >= BATCH_MAX_FILES || batch_bytes + fsize > BATCH_MAX_BYTES)
             {
                 break;
             }
             batch_bytes = batch_bytes.saturating_add(fsize);
             idx += 1;
-            if fsize >= BATCH_MAX_BYTES {
-                break;
-            }
         }
 
         let batch = &files[start..idx];
@@ -572,7 +742,11 @@ pub fn compress_directory_to_path(
                 match read_file(abs) {
                     Ok(bytes) => {
                         let original_size = bytes.len() as u64;
-                        let compressed = crate::codec::compress(&bytes);
+                        let compressed = if bytes.is_empty() {
+                            Vec::new()
+                        } else {
+                            crate::codec::compress(&bytes)
+                        };
                         drop(bytes);
                         let compressed_size = compressed.len() as u64;
                         let dt = t0.elapsed().as_secs_f64() * 1000.0;
@@ -611,12 +785,22 @@ pub fn compress_directory_to_path(
             writer
                 .write_all(&entry.original_size.to_le_bytes())
                 .map_err(|e| format!("write entry: {}", e))?;
+            if entry.original_size > 0 {
+                let ulen = entry.original_size as u32;
+                let clen = payload.len() as u32;
+                writer
+                    .write_all(&ulen.to_le_bytes())
+                    .map_err(|e| format!("write chunk header: {}", e))?;
+                writer
+                    .write_all(&clen.to_le_bytes())
+                    .map_err(|e| format!("write chunk header: {}", e))?;
+                writer
+                    .write_all(&payload)
+                    .map_err(|e| format!("write payload: {}", e))?;
+            }
             writer
-                .write_all(&entry.compressed_size.to_le_bytes())
-                .map_err(|e| format!("write entry: {}", e))?;
-            writer
-                .write_all(&payload)
-                .map_err(|e| format!("write payload: {}", e))?;
+                .write_all(&0u32.to_le_bytes())
+                .map_err(|e| format!("write eof sentinel: {}", e))?;
             total_original += entry.original_size;
             total_compressed += entry.compressed_size;
             entries.push(entry);
@@ -644,57 +828,145 @@ pub fn compress_directory_to_path(
     Ok((result, volume_count))
 }
 
-/// Decompress an NXAR archive into `output_dir`.
-///
-/// Each entry's path (relative to the archive root) is created
-/// under `output_dir` with the same directory structure. Existing
-/// files are overwritten.
-pub fn decompress_directory(archive: &[u8], output_dir: &Path) -> Result<DirectoryResult, String> {
-    let (entries, payloads) = deserialize_nxar(archive)?;
+/// Decompress an NXAR archive (v1 or streaming v2) from any `Read` stream
+/// into `output_dir` with bounded memory.
+pub fn decompress_directory_from_reader<R: Read>(
+    mut reader: R,
+    output_dir: &Path,
+) -> Result<DirectoryResult, String> {
+    let mut hdr = [0u8; 12];
+    reader
+        .read_exact(&mut hdr)
+        .map_err(|e| format!("read header: {}", e))?;
+    if &hdr[0..4] != NXAR_MAGIC {
+        return Err("bad magic (not an NXAR archive)".into());
+    }
+    let version = hdr[4];
+    if version != NXAR_VERSION && version != NXAR_VERSION_STREAM {
+        return Err(format!("unsupported NXAR version: {}", version));
+    }
+    let n_files = u32::from_le_bytes(hdr[8..12].try_into().map_err(|_| "bad header")?) as usize;
     fs::create_dir_all(output_dir).map_err(|e| format!("create output dir: {}", e))?;
 
     let total_start = Instant::now();
     let mut total_original: u64 = 0;
     let mut total_compressed: u64 = 0;
-    let mut out_entries: Vec<ArchiveEntry> = Vec::with_capacity(entries.len());
+    let mut out_entries: Vec<ArchiveEntry> = Vec::with_capacity(n_files);
 
-    for (entry, payload) in entries.iter().zip(payloads.iter()) {
-        if payload.is_empty() && entry.original_size == 0 {
-            // Skipped file during the original compress (unreadable).
-            out_entries.push(ArchiveEntry {
-                path: entry.path.clone(),
-                original_size: 0,
-                compressed_size: 0,
-                compress_time_ms: 0.0,
-            });
-            continue;
-        }
-        let t0 = Instant::now();
-        let bytes =
-            decompress(payload).map_err(|e| format!("decompress {} failed: {}", entry.path, e))?;
-        let dt = t0.elapsed().as_secs_f64() * 1000.0;
-        // Sanity: recovered length matches what we recorded.
-        if bytes.len() as u64 != entry.original_size {
-            return Err(format!(
-                "size mismatch for {}: expected {} got {}",
-                entry.path,
-                entry.original_size,
-                bytes.len()
-            ));
-        }
-        // Write to disk, creating parent dirs as needed.
-        let out_path = output_dir.join(&entry.path);
+    for _ in 0..n_files {
+        let mut len_buf = [0u8; 2];
+        reader
+            .read_exact(&mut len_buf)
+            .map_err(|e| format!("read name len: {}", e))?;
+        let name_len = u16::from_le_bytes(len_buf) as usize;
+        let mut name_bytes = vec![0u8; name_len];
+        reader
+            .read_exact(&mut name_bytes)
+            .map_err(|e| format!("read name: {}", e))?;
+        let rel_path = String::from_utf8(name_bytes).map_err(|_| "non-utf8 name")?;
+
+        let mut u64_buf = [0u8; 8];
+        reader
+            .read_exact(&mut u64_buf)
+            .map_err(|e| format!("read original_size: {}", e))?;
+        let original_size = u64::from_le_bytes(u64_buf);
+
+        let out_path = output_dir.join(&rel_path);
         if let Some(parent) = out_path.parent() {
             fs::create_dir_all(parent)
-                .map_err(|e| format!("create parent for {}: {}", entry.path, e))?;
+                .map_err(|e| format!("create parent for {}: {}", rel_path, e))?;
         }
-        fs::write(&out_path, &bytes).map_err(|e| format!("write {}: {}", entry.path, e))?;
-        total_original += entry.original_size;
-        total_compressed += entry.compressed_size;
+
+        let t0 = Instant::now();
+        let entry_compressed: u64;
+        if version == NXAR_VERSION {
+            reader
+                .read_exact(&mut u64_buf)
+                .map_err(|e| format!("read compressed_size: {}", e))?;
+            let compressed_size = u64::from_le_bytes(u64_buf);
+            entry_compressed = compressed_size;
+            if compressed_size == 0 && original_size == 0 {
+                out_entries.push(ArchiveEntry {
+                    path: rel_path,
+                    original_size: 0,
+                    compressed_size: 0,
+                    compress_time_ms: 0.0,
+                });
+                continue;
+            }
+            let mut payload = vec![0u8; compressed_size as usize];
+            reader
+                .read_exact(&mut payload)
+                .map_err(|e| format!("read payload {}: {}", rel_path, e))?;
+            let bytes =
+                decompress(&payload).map_err(|e| format!("decompress {} failed: {}", rel_path, e))?;
+            if bytes.len() as u64 != original_size {
+                return Err(format!(
+                    "size mismatch for {}: expected {} got {}",
+                    rel_path,
+                    original_size,
+                    bytes.len()
+                ));
+            }
+            fs::write(&out_path, &bytes).map_err(|e| format!("write {}: {}", rel_path, e))?;
+        } else {
+            let file =
+                fs::File::create(&out_path).map_err(|e| format!("create {}: {}", rel_path, e))?;
+            let mut writer = io::BufWriter::with_capacity(1024 * 1024, file);
+            let mut written: u64 = 0;
+            let mut comp_sum: u64 = 0;
+            let mut u32_buf = [0u8; 4];
+            loop {
+                reader
+                    .read_exact(&mut u32_buf)
+                    .map_err(|e| format!("read chunk len for {}: {}", rel_path, e))?;
+                let ulen = u32::from_le_bytes(u32_buf);
+                if ulen == 0 {
+                    break;
+                }
+                reader
+                    .read_exact(&mut u32_buf)
+                    .map_err(|e| format!("read comp len for {}: {}", rel_path, e))?;
+                let clen = u32::from_le_bytes(u32_buf);
+                let mut payload = vec![0u8; clen as usize];
+                reader
+                    .read_exact(&mut payload)
+                    .map_err(|e| format!("read chunk payload for {}: {}", rel_path, e))?;
+                let bytes = decompress(&payload)
+                    .map_err(|e| format!("decompress {} chunk failed: {}", rel_path, e))?;
+                if bytes.len() as u32 != ulen {
+                    return Err(format!(
+                        "chunk size mismatch for {}: expected {} got {}",
+                        rel_path,
+                        ulen,
+                        bytes.len()
+                    ));
+                }
+                writer
+                    .write_all(&bytes)
+                    .map_err(|e| format!("write {}: {}", rel_path, e))?;
+                written += bytes.len() as u64;
+                comp_sum += clen as u64;
+            }
+            writer
+                .flush()
+                .map_err(|e| format!("flush {}: {}", rel_path, e))?;
+            if written != original_size {
+                return Err(format!(
+                    "size mismatch for {}: expected {} got {}",
+                    rel_path, original_size, written
+                ));
+            }
+            entry_compressed = comp_sum;
+        }
+
+        let dt = t0.elapsed().as_secs_f64() * 1000.0;
+        total_original += original_size;
+        total_compressed += entry_compressed;
         out_entries.push(ArchiveEntry {
-            path: entry.path.clone(),
-            original_size: entry.original_size,
-            compressed_size: entry.compressed_size,
+            path: rel_path,
+            original_size,
+            compressed_size: entry_compressed,
             compress_time_ms: dt,
         });
     }
@@ -705,7 +977,7 @@ pub fn decompress_directory(archive: &[u8], output_dir: &Path) -> Result<Directo
     } else {
         total_original as f64 / total_compressed as f64
     };
-    let result = DirectoryResult {
+    Ok(DirectoryResult {
         root: output_dir.to_string_lossy().into_owned(),
         n_files: out_entries.len() as u64,
         total_original_size: total_original,
@@ -713,8 +985,23 @@ pub fn decompress_directory(archive: &[u8], output_dir: &Path) -> Result<Directo
         aggregate_ratio,
         total_time_ms: total_time,
         entries: out_entries,
-    };
-    Ok(result)
+    })
+}
+
+/// Decompress an NXAR archive (single file or `.001` split set) from disk
+/// using bounded-memory streaming I/O.
+pub fn decompress_directory_from_path(
+    archive_path: &Path,
+    output_dir: &Path,
+) -> Result<DirectoryResult, String> {
+    let reader =
+        SplitVolumeReader::open(archive_path).map_err(|e| format!("open archive: {}", e))?;
+    decompress_directory_from_reader(reader, output_dir)
+}
+
+/// Decompress an NXAR archive from an in-memory buffer into `output_dir`.
+pub fn decompress_directory(archive: &[u8], output_dir: &Path) -> Result<DirectoryResult, String> {
+    decompress_directory_from_reader(io::Cursor::new(archive), output_dir)
 }
 
 /// Serialize the (entries, payloads) into NXAR bytes.
@@ -1154,5 +1441,31 @@ mod tests {
             std::fs::read(dst.path().join("sub/b.txt")).unwrap(),
             payload_b
         );
+    }
+
+    #[test]
+    fn streaming_v2_multi_chunk_roundtrips() {
+        let src = tempfile::tempdir().unwrap();
+        let dst = tempfile::tempdir().unwrap();
+        let out_dir = tempfile::tempdir().unwrap();
+
+        // > 8 MB (STREAM_CHUNK_BYTES) to force multi-chunk v2 streaming compression.
+        let mut big = vec![0u8; 9 * 1024 * 1024 + 123];
+        for (i, b) in big.iter_mut().enumerate() {
+            *b = ((i * 31) % 251) as u8;
+        }
+        std::fs::write(src.path().join("big.pak"), &big).unwrap();
+        std::fs::write(src.path().join("empty.txt"), b"").unwrap();
+
+        let out_base = out_dir.path().join("big.nxs6");
+        let (res, _vols) = compress_directory_to_path(src.path(), &out_base, Some(2)).unwrap();
+        assert_eq!(res.n_files, 2);
+
+        let part1 = out_dir.path().join("big.nxs6.001");
+        let open_target = if part1.exists() { part1 } else { out_base };
+        let dec = decompress_directory_from_path(&open_target, dst.path()).unwrap();
+        assert_eq!(dec.n_files, 2);
+        assert_eq!(std::fs::read(dst.path().join("big.pak")).unwrap(), big);
+        assert_eq!(std::fs::read(dst.path().join("empty.txt")).unwrap(), b"");
     }
 }

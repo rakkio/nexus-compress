@@ -430,6 +430,34 @@ fn main() {
                 eprintln!("usage: nexus d [OPTIONS] <input> <output>");
                 std::process::exit(2);
             }
+            // Fast streaming path for NXAR (single or .001 split) so multi-GB
+            // archives never load into memory.
+            {
+                use std::io::Read;
+                let in_path = Path::new(&positional[1]);
+                let probe_path = if in_path.exists() {
+                    in_path.to_path_buf()
+                } else {
+                    Path::new(&format!("{}.001", positional[1])).to_path_buf()
+                };
+                if let Ok(mut f) = fs::File::open(&probe_path) {
+                    let mut magic = [0u8; 4];
+                    if f.read_exact(&mut magic).is_ok() && &magic == b"NXAR" {
+                        let out_path = Path::new(&positional[2]);
+                        std::fs::create_dir_all(out_path).expect("create output dir");
+                        let result = nexus_compress::nxar::decompress_directory_from_path(
+                            in_path,
+                            out_path,
+                        )
+                        .expect("decompress directory");
+                        eprintln!(
+                            "{} -> {} ({} files, {:.2}x)",
+                            positional[1], positional[2], result.n_files, result.aggregate_ratio
+                        );
+                        return;
+                    }
+                }
+            }
             let input = read_input_maybe_multipart(&positional[1]);
             // Auto-detect by magic.
             //
